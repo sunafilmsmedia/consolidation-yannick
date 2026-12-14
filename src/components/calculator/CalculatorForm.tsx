@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { CalculatorInput, DebtType } from "@/types/calculator";
 import Thermometer from "@/components/ui/Thermometer";
@@ -59,6 +59,20 @@ export default function CalculatorForm() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Vérification du téléphone par SMS (après les coordonnées).
+  const [verifyPhase, setVerifyPhase] = useState(false);
+  const [maskedPhone, setMaskedPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [sendingCode, setSendingCode] = useState(false);
+  const [checkingCode, setCheckingCode] = useState(false);
+  const [resendIn, setResendIn] = useState(0);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn((s) => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
+
   const isOwner = answers.ownership === "owner";
   const notOwner = answers.ownership === "not_owner";
   const hasMortgage = answers.hasMortgageChoice === "yes" || answers.hasMortgageChoice === "unsure";
@@ -113,7 +127,63 @@ export default function CalculatorForm() {
     [currentStep, answers]
   );
 
-  async function handleSubmit() {
+  // Envoie le code par texto (ou appel). Si Twilio n'est pas configuré,
+  // le serveur répond `skipped` et on soumet directement.
+  async function requestCode(channel: "sms" | "call" = "sms") {
+    setSendingCode(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/verify-phone/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: answers.phone, channel }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error ?? "Impossible d'envoyer le code. Vérifie ton numéro.");
+        return;
+      }
+      if (data.skipped) {
+        await handleSubmit();
+        return;
+      }
+      setMaskedPhone(data.maskedPhone ?? answers.phone ?? "");
+      setCode("");
+      setVerifyPhase(true);
+      setResendIn(30);
+    } catch {
+      setError("Une erreur est survenue. Réessaie dans un instant.");
+    } finally {
+      setSendingCode(false);
+    }
+  }
+
+  // Valide le code, puis soumet le lead avec le jeton signé.
+  async function checkCode(value: string) {
+    if (checkingCode) return;
+    setCheckingCode(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/verify-phone/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: answers.phone, code: value }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setError(data.error ?? "Ce code n'est pas le bon.");
+        setCode("");
+        return;
+      }
+      await handleSubmit(data.verificationToken);
+    } catch {
+      setError("Une erreur est survenue. Réessaie dans un instant.");
+    } finally {
+      setCheckingCode(false);
+    }
+  }
+
+  async function handleSubmit(verificationToken?: string) {
     setSubmitting(true);
     setError(null);
 
@@ -124,7 +194,7 @@ export default function CalculatorForm() {
       const res = await fetch("/api/submit-lead", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, verificationToken }),
       });
       const data = await res.json();
 
@@ -133,6 +203,7 @@ export default function CalculatorForm() {
           data.error ?? "Il manque quelques informations avant de générer ton résultat."
         );
         setSubmitting(false);
+        if (data.needsVerification) setVerifyPhase(false);
         return;
       }
 
@@ -228,14 +299,27 @@ export default function CalculatorForm() {
 
           <ProgressBar current={clampedIndex + 1} total={steps.length} />
 
-          <div key={currentStep} className="mt-8 animate-fadeUp">
-            <StepContent
-              step={currentStep}
-              answers={answers}
-              update={update}
-              advance={goNext}
-              isOwner={isOwner}
-            />
+          <div key={verifyPhase ? "verify" : currentStep} className="mt-8 animate-fadeUp">
+            {verifyPhase ? (
+              <VerifyStep
+                maskedPhone={maskedPhone}
+                code={code}
+                disabled={checkingCode}
+                onChange={(v) => {
+                  setCode(v);
+                  setError(null);
+                  if (v.length === 6) checkCode(v);
+                }}
+              />
+            ) : (
+              <StepContent
+                step={currentStep}
+                answers={answers}
+                update={update}
+                advance={goNext}
+                isOwner={isOwner}
+              />
+            )}
           </div>
 
           {error && (
@@ -244,6 +328,43 @@ export default function CalculatorForm() {
             </p>
           )}
 
+          {verifyPhase ? (
+            <div className="mt-8 space-y-4">
+              <button
+                onClick={() => checkCode(code)}
+                disabled={code.length !== 6 || checkingCode}
+                className="h-14 w-full rounded-2xl bg-gradient-to-r from-brand to-ai px-8 text-base font-extrabold text-black shadow-glow transition enabled:hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {checkingCode ? "Vérification…" : "Confirmer et voir mon résultat"}
+              </button>
+              <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-sm">
+                <button
+                  onClick={() => requestCode("sms")}
+                  disabled={resendIn > 0 || sendingCode}
+                  className="text-slate-300 underline-offset-4 hover:underline disabled:text-slate-500 disabled:no-underline"
+                >
+                  {resendIn > 0 ? `Renvoyer le code (${resendIn}s)` : "Renvoyer le code"}
+                </button>
+                <button
+                  onClick={() => requestCode("call")}
+                  disabled={resendIn > 0 || sendingCode}
+                  className="text-slate-300 underline-offset-4 hover:underline disabled:text-slate-500 disabled:no-underline"
+                >
+                  Recevoir un appel à la place
+                </button>
+                <button
+                  onClick={() => {
+                    setVerifyPhase(false);
+                    setCode("");
+                    setError(null);
+                  }}
+                  className="text-slate-300 underline-offset-4 hover:underline"
+                >
+                  Modifier mon numéro
+                </button>
+              </div>
+            </div>
+          ) : (
           <div className="mt-8 flex items-center gap-3">
             {clampedIndex > 0 && (
               <button
@@ -255,11 +376,11 @@ export default function CalculatorForm() {
             )}
             {currentStep === "contact" ? (
               <button
-                onClick={handleSubmit}
-                disabled={!canContinue}
+                onClick={() => requestCode("sms")}
+                disabled={!canContinue || sendingCode}
                 className="h-14 flex-1 rounded-2xl bg-gradient-to-r from-brand to-ai px-8 text-base font-extrabold text-black shadow-glow transition enabled:hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Voir mon résultat IA
+                {sendingCode ? "Envoi du code…" : "Voir mon résultat IA"}
               </button>
             ) : isAutoAdvance ? (
               <p className="text-sm text-white/40">Touche une réponse pour continuer →</p>
@@ -273,6 +394,7 @@ export default function CalculatorForm() {
               </button>
             )}
           </div>
+          )}
         </div>
 
         <aside className="hidden lg:block">
@@ -319,12 +441,18 @@ function validateStep(step: StepKey, a: Answers): boolean {
         !!a.fullName?.trim() &&
         !!a.email?.trim() &&
         /.+@.+\..+/.test(a.email ?? "") &&
-        !!a.phone?.trim() &&
+        isPlausiblePhone(a.phone) &&
         a.consentContact === true
       );
     default:
       return false;
   }
+}
+
+function isPlausiblePhone(phone?: string): boolean {
+  let d = (phone ?? "").replace(/\D/g, "");
+  if (d.length === 11 && d.startsWith("1")) d = d.slice(1);
+  return d.length === 10 && /^[2-9]\d{2}[2-9]/.test(d);
 }
 
 /* ------------------------------- Payload final ------------------------------ */
@@ -754,8 +882,11 @@ function ContactStep({
           onChange={(v) => update({ email: v })}
         />
         <Field
-          label="Numéro de téléphone"
+          label="Numéro de téléphone cellulaire"
           type="tel"
+          inputMode="tel"
+          autoComplete="tel-national"
+          placeholder="514 555-1234"
           value={answers.phone ?? ""}
           onChange={(v) => update({ phone: v })}
         />
@@ -780,11 +911,17 @@ function Field({
   value,
   onChange,
   type = "text",
+  inputMode,
+  autoComplete,
+  placeholder,
 }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   type?: string;
+  inputMode?: React.HTMLAttributes<HTMLInputElement>["inputMode"];
+  autoComplete?: string;
+  placeholder?: string;
 }) {
   return (
     <label className="block">
@@ -793,10 +930,51 @@ function Field({
       </span>
       <input
         type={type}
+        inputMode={inputMode}
+        autoComplete={autoComplete}
+        placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         className="w-full rounded-xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-ai focus:outline-none"
       />
     </label>
+  );
+}
+
+function VerifyStep({
+  maskedPhone,
+  code,
+  disabled,
+  onChange,
+}: {
+  maskedPhone: string;
+  code: string;
+  disabled: boolean;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div>
+      <StepTitle
+        title="Confirme ton numéro"
+        subtitle={`On vient de t'envoyer un code à 6 chiffres au ${maskedPhone}. Entre-le pour voir ton résultat.`}
+      />
+      <input
+        autoFocus
+        type="text"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        pattern="[0-9]*"
+        maxLength={6}
+        disabled={disabled}
+        value={code}
+        onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 6))}
+        placeholder="••••••"
+        aria-label="Code de vérification"
+        className="w-full rounded-2xl border border-white/15 bg-white/5 px-4 py-4 text-center text-3xl font-extrabold tracking-[0.6em] text-white placeholder:text-slate-600 focus:border-ai focus:outline-none disabled:opacity-50"
+      />
+      <p className="mt-3 text-xs text-slate-500">
+        Ton résultat s&apos;affiche tout de suite après. Le code expire dans 10 minutes.
+      </p>
+    </div>
   );
 }

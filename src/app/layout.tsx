@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 const META_PIXEL_ID = "1416704416957075";
 
 // Microsoft Clarity — per-déploiement, change selon le courtier.
-const CLARITY_ID = "xnw2yvo73y";
+const CLARITY_ID = "zt5cms2m1l";
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
